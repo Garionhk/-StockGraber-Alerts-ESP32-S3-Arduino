@@ -30,7 +30,7 @@
 #include "sg_webconfig.h"
 #include "sg_yahoo.h"
 
-static const char*    SG_VERSION      = "1.2.6";
+static const char*    SG_VERSION      = "1.2.7";
 
 static const uint32_t WDT_TIMEOUT_S   = 120;      // reboot if a loop wedges
 static const uint32_t NTP_RESYNC_MS   = 24UL * 3600UL * 1000UL;
@@ -139,10 +139,10 @@ static void announceStart(const Settings& s, bool atBoot) {
 // ---- report path ---------------------------------------------------------
 
 static void sendMarketReport(const Settings& s, const char* market,
+                             const String& day,
                              const std::vector<String>& symbols) {
-  // The date is only known once a fetch succeeds, but full parts go out as they
-  // fill, so title the report from the market's local date up front.
-  String day = marketLocalDate(market, time(nullptr));
+  // `day` is the trading day the report belongs to: today, or an earlier day
+  // it is catching up on.
   String title = String("StockGraber - ") + marketLabel(market) + " close " + day;
   String tags = String("chart_with_upwards_trend,") + NTFY_BOT_TAG;
   String crossTags = String("warning,") + NTFY_BOT_TAG;
@@ -175,6 +175,7 @@ static void checkDue(const Settings& s) {
   if (delay_ > 30) delay_ = 30;
 
   time_t now = time(nullptr);
+  if (now < 1700000000) return;            // clock not set yet (NTP pending)
   for (int i = 0; i < MARKET_COUNT; i++) {
     const char* market = MARKET_ORDER[i];
 
@@ -184,8 +185,10 @@ static void checkDue(const Settings& s) {
     if (mine.empty()) continue;
     sortByMarket(mine);                    // A-Z within the market
 
-    if (!marketIsDue(market, now, delay_)) continue;
-    String today = marketLocalDate(market, now);
+    // Usually today; a report that missed its day can still catch up (see
+    // marketReportDate), titled with the day it belongs to.
+    String today = marketReportDate(market, now, delay_);
+    if (!today.length()) continue;
     String last = cfgLastSent(market);
     if (last == today || last == today + "+") continue;
 
@@ -196,7 +199,7 @@ static void checkDue(const Settings& s) {
     bool retry = last == today + "*";
     if (retry) log(String("report ") + market + " was cut off by a restart; retrying");
     cfgSetLastSent(market, today + (retry ? "+" : "*"));
-    sendMarketReport(s, market, mine);
+    sendMarketReport(s, market, today, mine);
     cfgSetLastSent(market, today);
   }
 }

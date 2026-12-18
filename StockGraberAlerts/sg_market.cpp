@@ -102,6 +102,29 @@ bool marketIsOpen(const char* market, time_t utc) {
   return minutes >= d.openMin && minutes < d.closeMin + ALERT_GRACE_MIN;
 }
 
+String marketReportDate(const char* market, time_t utc, int delayMin) {
+  const MarketDef& d = defOf(market);
+  struct tm t;
+  marketLocalTime(market, utc, t);
+  int minutes = t.tm_hour * 60 + t.tm_min;
+  bool weekday = t.tm_wday != 0 && t.tm_wday != 6;
+  if (weekday && minutes >= d.closeMin + delayMin) return marketLocalDate(market, utc);
+
+  // Before today's report time (or a weekend): the previous trading day's is
+  // owed until the next session opens.
+  if (weekday && d.openMin >= 0 && minutes >= d.openMin) return "";
+
+  // Step back from local noon, so a DST shift can't skip or repeat a date.
+  time_t noon = utc - (time_t)(minutes - 12 * 60) * 60;
+  for (int back = 1; back <= 7; back++) {
+    time_t day = noon - (time_t)back * 86400;
+    struct tm p;
+    marketLocalTime(market, day, p);
+    if (p.tm_wday != 0 && p.tm_wday != 6) return marketLocalDate(market, day);
+  }
+  return "";
+}
+
 String marketLocalDate(const char* market, time_t utc) {
   struct tm t;
   marketLocalTime(market, utc, t);

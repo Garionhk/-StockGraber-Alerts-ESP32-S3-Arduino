@@ -30,7 +30,7 @@
 #include "sg_webconfig.h"
 #include "sg_yahoo.h"
 
-static const char*    SG_VERSION      = "1.2.5";
+static const char*    SG_VERSION      = "1.2.6";
 
 static const uint32_t WDT_TIMEOUT_S   = 120;      // reboot if a loop wedges
 static const uint32_t NTP_RESYNC_MS   = 24UL * 3600UL * 1000UL;
@@ -186,11 +186,18 @@ static void checkDue(const Settings& s) {
 
     if (!marketIsDue(market, now, delay_)) continue;
     String today = marketLocalDate(market, now);
-    if (cfgLastSent(market) == today) continue;
+    String last = cfgLastSent(market);
+    if (last == today || last == today + "+") continue;
 
-    // Mark before sending so a failure can't refire every minute.
-    cfgSetLastSent(market, today);
+    // Mark before sending so a failure can't refire every minute: "<date>*"
+    // means under way. Finding that mark means the node rebooted mid-report,
+    // so it gets one more try ("<date>+"), then the day is given up. A report
+    // that ran to the end is marked "<date>" whether ntfy took it or not.
+    bool retry = last == today + "*";
+    if (retry) log(String("report ") + market + " was cut off by a restart; retrying");
+    cfgSetLastSent(market, today + (retry ? "+" : "*"));
     sendMarketReport(s, market, mine);
+    cfgSetLastSent(market, today);
   }
 }
 

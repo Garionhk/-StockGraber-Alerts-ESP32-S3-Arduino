@@ -61,9 +61,12 @@ static String dateFromTs(long long ts) {
 // Yahoo sends no Content-Length, so the response is delimited by connection
 // close: parsing straight off the socket mistakes a momentary gap in the TCP
 // stream for EOF and truncates the document (json: IncompleteInput).
-// getString() keeps reading until the body is genuinely finished. At ~30 KB a
-// report payload clears the PSRAM allocation threshold, so the buffer lands in
-// SPIRAM and the internal heap stays free for TLS.
+// readBody() keeps reading until the server closes the connection. It does
+// not use getString(): with no Content-Length, the core reads for as long as
+// the socket looks connected, with no time limit, so a connection that stalls
+// without closing hung the task until the watchdog rebooted the node (seen
+// during `status`, and it cost that day's report). readBody() gives up after
+// 15 s without data or 45 s in all, and the fetch is retried.
 //
 // A 429 means Yahoo is throttling. One retry after a short pause is usually
 // enough when a long `status` or report briefly runs ahead of it.
@@ -72,6 +75,33 @@ static String dateFromTs(long long ts) {
 // out: Yahoo's edge intermittently drops new connections when a `status` opens
 // dozens in a row. Those are retried too, with a growing pause.
 static const int YAHOO_ATTEMPTS = 3;
+static const uint32_t BODY_IDLE_MS  = 15000;  // no data for this long: stalled
+static const uint32_t BODY_TOTAL_MS = 45000;  // whole body, at most
+
+// Reads the body until the server closes the connection (HTTP/1.0). False if
+// it stalls or runs past BODY_TOTAL_MS.
+static bool readBody(HTTPClient& http, String& out) {
+  out = "";
+  auto* sock = http.getStreamPtr();
+  if (!sock) return false;
+  uint8_t buf[1024];
+  uint32_t start = millis(), last = start;
+  for (;;) {
+    int n = sock->available();
+    if (n > 0) {
+      int r = sock->read(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf));
+      if (r > 0) {
+        out.concat((const char*)buf, r);
+        last = millis();
+        continue;
+      }
+    }
+    if (!sock->connected() && sock->available() <= 0) return true;
+    uint32_t now = millis();
+    if (now - last > BODY_IDLE_MS || now - start > BODY_TOTAL_MS) return false;
+    delay(5);
+  }
+}
 
 static bool yahooGet(const String& url, String& payload, String& err) {
   for (int attempt = 0; attempt < YAHOO_ATTEMPTS; attempt++) {
@@ -97,15 +127,20 @@ static bool yahooGet(const String& url, String& payload, String& err) {
     http.addHeader("Accept", "application/json");
 
     int code = http.GET();
+    bool retryable;
     if (code == 200) {
-      payload = http.getString();
+      bool complete = readBody(http, payload);
       http.end();
-      return true;
+      if (complete) return true;
+      payload = "";
+      err = "response stalled";
+      retryable = true;
+    } else {
+      http.end();
+      // 401/403 would mean Yahoo started demanding a cookie/crumb; 429 = throttled
+      err = "HTTP " + String(code);
+      retryable = code == 429 || code < 0;
     }
-    http.end();
-    // 401/403 would mean Yahoo started demanding a cookie/crumb; 429 = throttled
-    err = "HTTP " + String(code);
-    bool retryable = code == 429 || code < 0;
     if (!retryable || attempt + 1 >= YAHOO_ATTEMPTS) return false;
     uint32_t wait = YAHOO_RETRY_MS * (attempt + 1);
     Serial.println("[sg] yahoo: " + err + ", retry " + String(attempt + 1) +

@@ -107,9 +107,17 @@ bool ntfyPoll(const Settings& s, String& since, std::vector<String>& out) {
   }
   g_ntfyPollOk++;
 
-  // Newline-delimited JSON: one object per line.
+  // Newline-delimited JSON: one object per line. poll=1 answers at once and
+  // closes; the deadline stops a connection that stalls without closing from
+  // holding the task until the watchdog reboots the node.
+  static const uint32_t POLL_READ_MS = 30000;
+  uint32_t started = millis();
   Stream& stream = http.getStream();
   while (stream.available() || http.connected()) {
+    if (millis() - started > POLL_READ_MS) {
+      Serial.println("[sg] ntfy poll: read stalled, giving up");
+      break;
+    }
     String line = stream.readStringUntil('\n');
     line.trim();
     if (!line.length()) {

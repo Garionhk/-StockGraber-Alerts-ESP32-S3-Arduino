@@ -6,6 +6,8 @@
 
 #include <time.h>
 
+#include <vector>
+
 #include "sg_alerts.h"
 #include "sg_calc.h"
 #include "sg_config.h"
@@ -54,6 +56,8 @@ const char PAGE_HEAD[] PROGMEM =
     "small{color:#888;font-size:.75rem}"
     "button{margin-top:1.2rem;width:100%;padding:.7rem;font-size:1rem;border:0;"
     "border-radius:4px;background:#2a7;color:#022;font-weight:600}"
+    "button.net{margin:.3rem 0 0;padding:.5rem;font-size:.85rem;font-weight:400;"
+    "text-align:left;background:#1c1c1c;color:#eee;border:1px solid #444}"
     ".row{display:flex;gap:.6rem}.row>div{flex:1}"
     ".err{background:#833;padding:.5rem;border-radius:4px;margin-bottom:.8rem}"
     "</style>";
@@ -81,16 +85,48 @@ bool authorized() {
   return false;
 }
 
+String jsonEscape(const String& in) {
+  String out;
+  for (unsigned int i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if ((unsigned char)c < 0x20) out += ' ';
+    else out += c;
+  }
+  return out;
+}
+
+// [{"n":"MyWifi","s":[-53,-64,-71]}, ...]: one entry per network name with
+// the signal of each access point carrying it, strongest first.
 void handleScan() {
   if (!authorized()) return;
 
-  int n = WiFi.scanNetworks();
-  String j = "[";
-  for (int i = 0; i < n && i < 30; i++) {
-    if (i) j += ",";
-    j += "\"" + htmlEscape(WiFi.SSID(i)) + "\"";
+  // The fallback portal keeps trying to join in the background, and a scan
+  // fails while a join is running.
+  if (WiFi.status() != WL_CONNECTED) WiFi.disconnect();
+  int n = WiFi.scanNetworks();           // strongest first
+
+  std::vector<String> names, signals;
+  for (int i = 0; i < n; i++) {
+    String name = WiFi.SSID(i);
+    if (name.isEmpty()) continue;        // hidden
+    size_t k = 0;
+    while (k < names.size() && names[k] != name) k++;
+    if (k == names.size()) {
+      if (names.size() >= 30) continue;
+      names.push_back(name);
+      signals.push_back(String(WiFi.RSSI(i)));
+    } else {
+      signals[k] += "," + String(WiFi.RSSI(i));
+    }
   }
   WiFi.scanDelete();
+
+  String j = "[";
+  for (size_t k = 0; k < names.size(); k++) {
+    if (k) j += ",";
+    j += "{\"n\":\"" + jsonEscape(names[k]) + "\",\"s\":[" + signals[k] + "]}";
+  }
   server.send(200, "application/json", j + "]");
 }
 
@@ -115,8 +151,15 @@ void sendForm(const String& error) {
 
   p += "<h2>Wi-Fi</h2>";
   p += "<label>Network (2.4 GHz only)</label>";
-  p += "<input type=text name=ssid list=nets value='" + htmlEscape(s.wifiSsid) +
-       "' required><datalist id=nets></datalist>";
+  p += "<input type=text name=ssid id=ssid value='" + htmlEscape(s.wifiSsid) +
+       "' required><div id=nets><small>Looking for networks...</small></div>";
+  if (WiFi.status() == WL_CONNECTED)
+    p += "<small>Connected now: " + htmlEscape(WiFi.SSID()) + ", " +
+         String(WiFi.RSSI()) + " dBm, access point " + WiFi.BSSIDstr() +
+         ", channel " + String(WiFi.channel()) + ".</small>";
+  p += "<small>Tap a network to pick it; closer to 0 dBm is stronger. Where "
+       "several access points share a name, the node joins the strongest one "
+       "that accepts it.</small>";
   p += "<label>Password</label><input type=password name=wpass>";
   p += "<small>Leave blank to keep the stored password.</small>";
 
@@ -182,11 +225,19 @@ void sendForm(const String& error) {
 
   p += "<button type=submit>Save &amp; restart</button></form>";
 
-  // Populates the network picker. Typing a network name by hand is an easy
-  // way to get a one-character typo into flash.
-  p += "<script>fetch('/scan').then(r=>r.json()).then(a=>{"
-       "document.getElementById('nets').innerHTML="
-       "a.map(s=>'<option value=\"'+s+'\">').join('')}).catch(()=>{});</script>";
+  // Fills the network picker. Typing a network name by hand is an easy way to
+  // get a one-character typo into flash.
+  p += "<script>var N=document.getElementById('nets');"
+       "fetch('/scan').then(r=>r.json()).then(a=>{N.textContent='';"
+       "if(!a.length)N.textContent='No networks found. Reload to try again.';"
+       "a.forEach(w=>{var d=w.s[0],b=document.createElement('button');"
+       "b.type='button';b.className='net';"
+       "b.textContent=w.n+' \u2014 '+d+' dBm, '+(d>=-60?'strong':d>=-70?'good':"
+       "d>=-80?'weak':'very weak')+(w.s.length>1?' ('+w.s.length+"
+       "' access points: '+w.s.join(', ')+')':'');"
+       "b.onclick=()=>{document.getElementById('ssid').value=w.n};"
+       "N.appendChild(b)})}).catch(()=>{N.textContent="
+       "'Could not list networks. Reload to try again.'});</script>";
 
   server.send(200, "text/html", p);
 }

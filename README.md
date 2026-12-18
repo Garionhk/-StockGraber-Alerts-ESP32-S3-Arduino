@@ -16,23 +16,23 @@ ntfy, one-shot price alerts, plus remote commands (`status`, `list`, `<CODE>`,
 
 ## Prebuilt firmware
 
-**v1.2.7** is on the [releases page](https://github.com/Garionhk/-StockGraber-Alerts-ESP32-S3-Arduino/releases)
+**v1.2.8** is on the [releases page](https://github.com/Garionhk/-StockGraber-Alerts-ESP32-S3-Arduino/releases)
 for a 16 MB ESP32-S3 N16R8 — no toolchain needed. **New board:** write the
 merged image, then set it up from your phone (§4.1):
 
 ```
-esptool --port /dev/cu.usbmodem14401 --baud 460800 write-flash 0x0 stockgraber-v1.2.7-esp32s3-n16r8.bin
+esptool --port /dev/cu.usbmodem14401 --baud 460800 write-flash 0x0 stockgraber-v1.2.8-esp32s3-n16r8.bin
 ```
 
 **Upgrading a StockGraber node:** write only the app, at `0x10000`. The merged
 image would overwrite the saved settings and watchlist with blank flash:
 
 ```
-esptool --port /dev/cu.usbmodem14401 --baud 460800 write-flash 0x10000 stockgraber-v1.2.7-esp32s3-n16r8-app.bin
+esptool --port /dev/cu.usbmodem14401 --baud 460800 write-flash 0x10000 stockgraber-v1.2.8-esp32s3-n16r8-app.bin
 ```
 
  Checksum, release notes and the full
-flashing guide: [`dist/RELEASE-v1.2.7.md`](dist/RELEASE-v1.2.7.md),
+flashing guide: [`dist/RELEASE-v1.2.8.md`](dist/RELEASE-v1.2.8.md),
 [`flash.md`](flash.md).
 
 ---
@@ -141,7 +141,7 @@ On a board with no stored settings, the node starts its own Wi-Fi network:
 
 | Section | Fields |
 |---|---|
-| Wi-Fi | network (picked from a live scan — 2.4 GHz only) and password |
+| Wi-Fi | network (picked from a live scan that shows each signal strength — 2.4 GHz only) and password |
 | ntfy | server URL (`https://ntfy.sh`, or `http://192.168.1.5:8080` for a self-hosted one) and topic |
 | ntfy login | username + password, or a token — blank for an open server. A token wins over username/password. |
 | Passphrases | command passphrase, and an admin password for this page |
@@ -209,13 +209,13 @@ Not stored in NVS — a normal reflash is enough.
 | `WL_MAX` | `sg_config.h` | 73 | `200` — max watchlist size (see §8) |
 | `AL_MAX` | `sg_alerts.h` | 28 | `50` — max price alerts (see §8) |
 | `ALERT_CHECK_MS` | `sg_alerts.cpp` | 11 | 5 min between price-alert sweeps |
-| `SG_VERSION` | `StockGraberAlerts.ino` | 33 | `"1.2.7"` — shown at boot and in the startup notice; bump per release |
-| `WDT_TIMEOUT_S` | `StockGraberAlerts.ino` | 34 | `120` — watchdog reboot timeout |
-| `NTP_RESYNC_MS` | `StockGraberAlerts.ino` | 35 | 24 h between clock resyncs |
-| `DUE_CHECK_MS` | `StockGraberAlerts.ino` | 36 | 60 s between "is a market due?" checks |
-| `WIFI_TIMEOUT_MS` | `StockGraberAlerts.ino` | 37 | 30 s for the first join before falling back to the AP |
-| `WIFI_RETRY_MS` | `StockGraberAlerts.ino` | 38 | 10 s between re-joins while in AP fallback |
-| `BOOT_WINDOW_MS` | `StockGraberAlerts.ino` | 39 | 2 s after boot to press BOOT for setup |
+| `SG_VERSION` | `StockGraberAlerts.ino` | 36 | `"1.2.8"` — shown at boot and in the startup notice; bump per release |
+| `WDT_TIMEOUT_S` | `StockGraberAlerts.ino` | 38 | `120` — watchdog reboot timeout |
+| `NTP_RESYNC_MS` | `StockGraberAlerts.ino` | 39 | 24 h between clock resyncs |
+| `DUE_CHECK_MS` | `StockGraberAlerts.ino` | 40 | 60 s between "is a market due?" checks |
+| `AP_TRY_MS` | `StockGraberAlerts.ino` | 80 | 12 s for one access point to accept the node before the next is tried |
+| `WIFI_RETRY_MS` | `StockGraberAlerts.ino` | 41 | 10 s between join rounds in AP fallback (60 s while a phone is on the portal) |
+| `BOOT_WINDOW_MS` | `StockGraberAlerts.ino` | 43 | 2 s after boot to press BOOT for setup |
 
 ---
 
@@ -315,11 +315,13 @@ arduino-cli monitor -p /dev/cu.usbmodem14401 --config baudrate=115200
 A healthy boot:
 
 ```
-[sg] StockGraber Alerts v1.2.7 (ESP32-S3) starting
+[sg] StockGraber Alerts v1.2.8 (ESP32-S3) starting
 [sg] PSRAM: 8388608 bytes free 8386096
 [sg] press BOOT now to open the setup portal
 [sg] wifi: connecting to your-wifi
-[sg] wifi: ok 192.168.1.42
+[sg] wifi: 2 access point(s) for your-wifi among 14 networks in range
+[sg] wifi: trying AA:BB:CC:DD:EE:01, channel 6, -58 dBm
+[sg] wifi: ok 192.168.1.42 rssi -58 dBm via AA:BB:CC:DD:EE:01
 [sg] ntp: clock synced
 [sg] web: settings page at http://192.168.1.42
 [sg] startup notice sent
@@ -336,7 +338,7 @@ StockGraber - node started
 Reset: power-on
 IP: 192.168.1.42
 Settings: http://192.168.1.42
-Firmware: v1.2.7
+Firmware: v1.2.8
 Watchlist: 5 of 200 symbols
 Heap: 158 KB free
 Wi-Fi signal: -58 dBm
@@ -407,6 +409,10 @@ market's close. A report that misses its day — the node was busy, restarting o
 offline past local midnight — still goes out, titled with its own date, until
 the market's next session opens (for currencies, futures and crypto, until the
 next day's report is due). Only the latest trading day is caught up.
+
+If ntfy does not take a report, the node keeps it and resends until it gets
+through: after 1 minute, then at growing gaps of up to 15 minutes. Parts that
+did arrive are not repeated.
 
 From the app you can send:
 
@@ -530,13 +536,21 @@ topics are public, so an ungated topic stays read-only. Aliases work too
   an ntfy poll at 30 s: the core reads a reply with no length header for as
   long as the socket looks open, so a connection that stalled without closing
   hung the node until the watchdog fired.
-- **A report cut off by a restart is retried once.** A market is marked
-  "under way" before its report and "sent" after. Finding it still under way
-  after a reboot sends it once more; a second failure gives up for the day.
+- **A report is owed until ntfy accepts it.** A market is marked "under way"
+  before its report and "sent" only once every part is accepted. Refused parts
+  wait in RAM and are resent as written. A restart loses them but not the mark,
+  so the report is built again, as long as that market has not reopened. A
+  report cut off by five restarts is given up, so one that crashes the node
+  cannot keep it rebooting.
 - **Settings live in NVS, not the binary.** The portal is the WOL-NTFY
   project's design: SoftAP + captive portal before provisioning, SoftAP + STA as
   a fallback while Wi-Fi is down, and a login-protected page on the LAN. DNS is
   only hijacked in AP mode; doing it on the LAN would break name resolution.
+- **Wi-Fi joins the strongest access point that accepts the node.** Where
+  several share one name (mesh, or a controller such as Omada), the core joins
+  the first one it hears and returns to it even if the router refuses the node
+  there. So the node scans and tries each from strongest to weakest. It chooses
+  only when joining: it does not move to a stronger one while connected.
 - **The `ok` sentinel is written last** when saving, so a power cut mid-save
   reads as unprovisioned rather than half-valid.
 
@@ -546,7 +560,7 @@ topics are public, so an ungated topic stays read-only. Aliases work too
 |---|---|
 | Serial Monitor blank, board otherwise fine | **USB CDC On Boot** disabled — `Serial` is going to the UART pins. |
 | Boots into `SETUP MODE` every time | No complete settings in NVS (or a save was cut off). Finish the form in §4.1. |
-| `wifi unreachable; portal at …` | Router down, wrong password, or a 5 GHz-only network. Fix it from the `StockGraber-Setup-XXXX` network (§4.2); the node also keeps retrying on its own. |
+| `wifi unreachable; portal at …` | Router down, wrong password, a 5 GHz-only network, or every access point in range refusing the node (the log names each one it tried and why it failed). Fix it from the `StockGraber-Setup-XXXX` network (§4.2); the node also keeps retrying on its own. |
 | Settings page says *Settings locked* | Board set up by the old `sg_secrets.h` flow — no admin password yet. See §4.3. |
 | BOOT press does nothing / board seems dead after it | BOOT was held through the reset, which starts the serial bootloader. Press EN, release, *then* press BOOT (§4.2). |
 | `HTTP 401` / `HTTP 403` from ntfy | The server wants a login, or rejected it. Check username/password/token on the settings page. |
@@ -572,9 +586,6 @@ topics are public, so an ungated topic stays read-only. Aliases work too
 - **Yahoo access is the fragile part.** `yfinance` quietly handles cookies,
   crumbs and rate limits; here it's a browser-ish User-Agent. If Yahoo starts
   demanding a crumb, `yahooFetch()` is the thing to fix.
-- **The daily report path has not been observed running.** It shares the fetch
-  code that the `status` command exercises, but it only fires after a market
-  close and hasn't yet been seen end-to-end.
 
 ## Verified status
 
@@ -584,9 +595,10 @@ ntfy command polling and replies, Yahoo fetches for all watchlist symbols,
 passphrase-gated `add`/`remove`, and the startup notification — all with the
 old compile-time `sg_secrets.h` setup.
 
-**The web portal is verified by build only on this board.** Setup mode, the
-captive-portal pop-up, AP fallback, the BOOT-button window, ntfy login and
-`factoryreset` have not yet been run on the S3.
+**The web portal has been used on this board**: setup mode opened through the
+BOOT window, AP fallback with the node rejoining on its own, and changing the
+Wi-Fi from the page. ntfy login and `factoryreset` have not yet been run on
+the S3.
 
 **v1.1.0 (price alerts, 200-symbol watchlist) is verified by build and host
 test only.** Alert parsing, storage, the trigger rules (session high/low vs.
@@ -601,7 +613,7 @@ settings page probed every 0.5 s: 297 of 297 answered, the slowest in 0.27 s.
 The v1.1.0 code beforehand ran an hour there without a crash and answered
 `status` commands; price alerts firing on the board are still untested.
 
-Build size: ~1.15 MB (36% of the 3 MB app partition), 47.7 KB static RAM.
+Build size: ~1.18 MB (37% of the 3 MB app partition), 47.7 KB static RAM.
 
 ## Disclaimer
 

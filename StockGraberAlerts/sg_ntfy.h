@@ -46,8 +46,15 @@ bool ntfyPoll(const Settings& s, String& since, std::vector<String>& out);
 // Titles are left alone when everything fits in one message; otherwise parts
 // read "<title> (1)", "<title> (2)" ... and the last "<title> (3/3)".
 //
+// Parts that ntfy did not take are kept, so a caller can resend just those.
+//
 // A part holding anything passed to markUrgent() goes out at the urgent
 // priority and tags -- a report flags only the part with the golden cross.
+struct NtfyPart {
+  String title, body, tags;
+  int priority;
+};
+
 class NtfyChunker {
  public:
   static const size_t PART_MAX = 3800;   // headroom under ntfy's 4096 bytes
@@ -67,6 +74,7 @@ class NtfyChunker {
   bool finish(String& err);
 
   int parts() const { return sent_; }
+  const std::vector<NtfyPart>& failed() const { return failed_; }
 
  private:
   bool publishPart(const String& title);
@@ -78,4 +86,5 @@ class NtfyChunker {
   bool urgent_ = false;
   bool ok_ = true;
   int sent_ = 0;
+  std::vector<NtfyPart> failed_;
 };

@@ -178,6 +178,8 @@ bool NtfyChunker::publishPart(const String& title) {
   if (!ok) {
     ok_ = false;
     err_ = err;
+    failed_.push_back({title, body_, urgent_ ? urgentTags_ : tags_,
+                       urgent_ ? urgentPriority_ : priority_});
     Serial.println("[sg] ntfy part " + String(sent_ + 1) + " failed: " + err);
   }
   sent_++;

@@ -21,6 +21,9 @@
 #include <esp_task_wdt.h>
 #include <time.h>
 
+#include <algorithm>
+#include <vector>
+
 #include "sg_alerts.h"
 #include "sg_calc.h"
 #include "sg_commands.h"
@@ -30,13 +33,13 @@
 #include "sg_webconfig.h"
 #include "sg_yahoo.h"
 
-static const char*    SG_VERSION      = "1.2.7";
+static const char*    SG_VERSION      = "1.2.8";
 
 static const uint32_t WDT_TIMEOUT_S   = 120;      // reboot if a loop wedges
 static const uint32_t NTP_RESYNC_MS   = 24UL * 3600UL * 1000UL;
 static const uint32_t DUE_CHECK_MS    = 60UL * 1000UL;
-static const uint32_t WIFI_TIMEOUT_MS = 30000;    // first join at boot
-static const uint32_t WIFI_RETRY_MS   = 10000;    // re-join while in AP fallback
+static const uint32_t WIFI_RETRY_MS   = 10000;    // between join rounds in AP fallback
+static const uint32_t WIFI_RETRY_BUSY_MS = 60000; // ... while someone is on the portal
 static const uint32_t BOOT_WINDOW_MS  = 2000;     // time to press BOOT for setup
 static const uint32_t NET_STACK_BYTES = 12288;    // TLS + JSON; loop() gets 8 KB
 
@@ -56,6 +59,7 @@ static uint32_t   g_lastPoll     = 0;
 static uint32_t   g_lastDueCheck = 0;
 static uint32_t   g_lastNtpSync  = 0;
 static uint32_t   g_lastWifiTry  = 0;
+static bool       g_wifiRound    = false;  // a join round is under way (fallback)
 static uint32_t   g_lastHealth   = 0;
 static const uint32_t HEALTH_LOG_MS = 5UL * 60UL * 1000UL;
 
@@ -63,7 +67,80 @@ static void log(const String& msg) { Serial.println("[sg] " + msg); }
 
 // ---- setup helpers -------------------------------------------------------
 
-static bool wifiConnect(const Settings& s, uint32_t timeoutMs = WIFI_TIMEOUT_MS) {
+// Joining Wi-Fi. Several access points often share one network name, and the
+// core joins the first it hears rather than the strongest, and keeps going back
+// to it even if the router does not allow this node there. So the node scans,
+// then tries each access point from strongest to weakest until one takes it.
+struct ApChoice { uint8_t bssid[6]; int32_t channel; int32_t rssi; };
+static std::vector<ApChoice> g_aps;              // this round, strongest first
+static size_t            g_apNext     = 0;       // next one to try
+static bool              g_apTrying   = false;
+static uint32_t          g_apSince    = 0;
+static volatile bool     g_apRefused  = false;   // set from the Wi-Fi event task
+static const uint32_t    AP_TRY_MS    = 12000;   // join + DHCP, per access point
+
+static void onWifiDown(WiFiEvent_t, WiFiEventInfo_t info) {
+  uint8_t why = info.wifi_sta_disconnected.reason;
+  // Our own disconnect() before the next try; it can arrive after that try
+  // has started and must not count as a refusal.
+  if (why == WIFI_REASON_ASSOC_LEAVE || why == WIFI_REASON_AUTH_LEAVE) return;
+  g_apRefused = true;
+  log(String("wifi: disconnected, reason ") + why + " (" +
+      WiFi.disconnectReasonName((wifi_err_reason_t)why) + ")");
+}
+
+// Blocks for about 3 s.
+static void wifiScanAps(const String& ssid) {
+  g_aps.clear();
+  g_apNext = 0;
+  g_apTrying = false;
+  WiFi.disconnect();                     // a scan fails while a join is running
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != ssid) continue;
+    ApChoice ap;
+    memcpy(ap.bssid, WiFi.BSSID(i), sizeof(ap.bssid));
+    ap.channel = WiFi.channel(i);
+    ap.rssi = WiFi.RSSI(i);
+    g_aps.push_back(ap);
+  }
+  WiFi.scanDelete();
+  std::sort(g_aps.begin(), g_aps.end(),
+            [](const ApChoice& x, const ApChoice& y) { return x.rssi > y.rssi; });
+  log("wifi: " + String((int)g_aps.size()) + " access point(s) for " + ssid +
+      " among " + String(n) + " networks in range");
+}
+
+// Moves the round along without blocking. False once every access point has
+// been tried.
+static bool wifiTryNext(const Settings& s) {
+  if (g_apTrying && !g_apRefused && millis() - g_apSince < AP_TRY_MS) return true;
+  g_apTrying = false;
+
+  // Nothing heard: the name may be hidden, so make one plain attempt.
+  bool blind = g_aps.empty() && g_apNext == 0;
+  if (!blind && g_apNext >= g_aps.size()) return false;
+
+  WiFi.disconnect();
+  if (blind) {
+    WiFi.begin(s.wifiSsid.c_str(), s.wifiPassword.c_str());
+  } else {
+    const ApChoice& ap = g_aps[g_apNext];
+    char mac[18];
+    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", ap.bssid[0],
+             ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+    log(String("wifi: trying ") + mac + ", channel " + String(ap.channel) + ", " +
+        String(ap.rssi) + " dBm");
+    WiFi.begin(s.wifiSsid.c_str(), s.wifiPassword.c_str(), ap.channel, ap.bssid);
+  }
+  g_apNext++;
+  g_apRefused = false;
+  g_apSince = millis();
+  g_apTrying = true;
+  return true;
+}
+
+static bool wifiConnect(const Settings& s) {
   if (WiFi.status() == WL_CONNECTED) return true;
   if (!s.wifiSsid.length()) { log("no wifi ssid configured"); return false; }
 
@@ -72,16 +149,19 @@ static bool wifiConnect(const Settings& s, uint32_t timeoutMs = WIFI_TIMEOUT_MS)
   // Modem sleep (the core's default) lets the radio doze between beacons;
   // on this node that showed up as dropped TCP connections and failed polls.
   WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(s.wifiSsid.c_str(), s.wifiPassword.c_str());
-  uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
-    delay(500);
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    log("wifi: ok " + WiFi.localIP().toString() + " rssi " + String(WiFi.RSSI()) +
-      " dBm");
-    return true;
+  WiFi.setAutoReconnect(false);          // it would fight the walk below
+  // Two rounds: one lost packet shouldn't send a booting node to its portal.
+  for (int round = 0; round < 2; round++) {
+    wifiScanAps(s.wifiSsid);
+    while (WiFi.status() != WL_CONNECTED && wifiTryNext(s)) {
+      esp_task_wdt_reset();
+      delay(50);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      log("wifi: ok " + WiFi.localIP().toString() + " rssi " +
+          String(WiFi.RSSI()) + " dBm via " + WiFi.BSSIDstr());
+      return true;
+    }
   }
   log("wifi: FAILED");
   return false;
@@ -138,7 +218,53 @@ static void announceStart(const Settings& s, bool atBoot) {
 
 // ---- report path ---------------------------------------------------------
 
-static void sendMarketReport(const Settings& s, const char* market,
+// Report parts ntfy did not take, resent until it does. They are kept as
+// written, so a resend still shows that day's close and never repeats a part
+// that did arrive. Only the network task touches this. It does not survive a
+// restart; the "<date>!" mark does, and has the report built again.
+struct Unsent { const char* market; String day; NtfyPart part; };
+static std::vector<Unsent> g_unsent;
+static uint32_t g_unsentLastTry = 0;
+static uint32_t g_unsentWaitMs  = 0;
+static const uint32_t RESEND_MIN_MS = 60UL * 1000UL;
+static const uint32_t RESEND_MAX_MS = 15UL * 60UL * 1000UL;
+static const size_t   UNSENT_MAX    = 60;      // ~4 KB each; oldest go first
+
+// Times a report may be cut off by a restart before its day is given up, so
+// one that crashes the node can't keep it rebooting for good.
+static const int REPORT_MAX_CUTS = 5;
+
+static bool hasUnsent(const char* market, const String& day) {
+  for (const Unsent& u : g_unsent)
+    if (strcmp(u.market, market) == 0 && u.day == day) return true;
+  return false;
+}
+
+static void resendUnsent(const Settings& s) {
+  if (g_unsent.empty() || millis() - g_unsentLastTry < g_unsentWaitMs) return;
+  while (!g_unsent.empty()) {
+    if (WiFi.status() != WL_CONNECTED) return;
+    esp_task_wdt_reset();
+    Unsent u = g_unsent.front();
+    g_unsent.erase(g_unsent.begin());
+    String err;
+    if (!ntfyPublish(s, u.part.title, u.part.body, u.part.priority,
+                     u.part.tags, err)) {
+      g_unsent.push_back(u);             // to the back: one bad part can't block
+      g_unsentWaitMs = min(g_unsentWaitMs * 2, RESEND_MAX_MS);
+      g_unsentLastTry = millis();
+      log(String("report ") + u.market + " " + u.day + " still unsent: " + err +
+          "; next try in " + String(g_unsentWaitMs / 1000) + " s");
+      return;
+    }
+    log(String("report ") + u.market + " " + u.day + " resent");
+    if (!hasUnsent(u.market, u.day) && cfgLastSent(u.market) == u.day + "!")
+      cfgSetLastSent(u.market, u.day);
+  }
+}
+
+// True if ntfy took every part; the parts it did not take are queued.
+static bool sendMarketReport(const Settings& s, const char* market,
                              const String& day,
                              const std::vector<String>& symbols) {
   // `day` is the trading day the report belongs to: today, or an earlier day
@@ -163,6 +289,15 @@ static void sendMarketReport(const Settings& s, const char* market,
   bool ok = out.finish(err);
   log(String("report ") + market + (ok ? " sent" : " FAILED: " + err) +
       (out.parts() > 1 ? " (" + String(out.parts()) + " parts)" : String("")));
+  if (ok) return true;
+
+  for (const NtfyPart& p : out.failed()) {
+    if (g_unsent.size() >= UNSENT_MAX) g_unsent.erase(g_unsent.begin());
+    g_unsent.push_back({market, day, p});
+  }
+  g_unsentWaitMs = RESEND_MIN_MS;
+  g_unsentLastTry = millis();
+  return false;
 }
 
 static void checkDue(const Settings& s) {
@@ -177,6 +312,7 @@ static void checkDue(const Settings& s) {
   time_t now = time(nullptr);
   if (now < 1700000000) return;            // clock not set yet (NTP pending)
   for (int i = 0; i < MARKET_COUNT; i++) {
+    if (WiFi.status() != WL_CONNECTED) return;   // still owed; next pass
     const char* market = MARKET_ORDER[i];
 
     std::vector<String> mine;
@@ -190,17 +326,21 @@ static void checkDue(const Settings& s) {
     String today = marketReportDate(market, now, delay_);
     if (!today.length()) continue;
     String last = cfgLastSent(market);
-    if (last == today || last == today + "+") continue;
+    if (last == today || hasUnsent(market, today)) continue;
 
-    // Mark before sending so a failure can't refire every minute: "<date>*"
-    // means under way. Finding that mark means the node rebooted mid-report,
-    // so it gets one more try ("<date>+"), then the day is given up. A report
-    // that ran to the end is marked "<date>" whether ntfy took it or not.
-    bool retry = last == today + "*";
-    if (retry) log(String("report ") + market + " was cut off by a restart; retrying");
-    cfgSetLastSent(market, today + (retry ? "+" : "*"));
-    sendMarketReport(s, market, today, mine);
-    cfgSetLastSent(market, today);
+    // Marks: "<date>" delivered; "<date>!" some of it not yet taken by ntfy
+    // (resendUnsent has it, or after a restart it is built again here);
+    // "<date>*N" under way for the Nth time. Finding "*N" means a restart cut
+    // it off ("*" and "+" are the same from firmware before v1.2.8).
+    int cuts = 0;
+    if (last == today + "*") cuts = 1;
+    else if (last == today + "+") cuts = 2;
+    else if (last.startsWith(today + "*")) cuts = last.substring(today.length() + 1).toInt();
+    if (cuts >= REPORT_MAX_CUTS) continue;
+    if (cuts) log(String("report ") + market + " was cut off by a restart; retrying");
+    cfgSetLastSent(market, today + "*" + String(cuts + 1));
+    bool ok = sendMarketReport(s, market, today, mine);
+    cfgSetLastSent(market, ok ? today : today + "!");
   }
 }
 
@@ -311,6 +451,7 @@ static void netTask(void*) {
       }
       if (millis() - g_lastDueCheck >= DUE_CHECK_MS) {
         g_lastDueCheck = millis();
+        resendUnsent(s);
         checkDue(s);
       }
       alertsTick(s);                     // at most one quote per pass
@@ -333,6 +474,7 @@ static void netTask(void*) {
 // back should not need a reboot.
 static void startApFallback() {
   g_mode = Mode::ApFallback;
+  g_wifiRound = false;
   g_lastWifiTry = millis();
   webconfig::beginAP(/*requireAuth=*/true);
   log("wifi unreachable; portal at " + webconfig::settingsUrl() +
@@ -352,6 +494,7 @@ void setup() {
     log("WARNING: no PSRAM detected -- set Tools > PSRAM to 'OPI PSRAM'");
 
   cfgLoad(g_settings);
+  WiFi.onEvent(onWifiDown, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   // Only worth waiting for on a provisioned board; otherwise setup is next anyway.
   bool forced = g_settings.provisioned && bootButtonPressed();
@@ -391,9 +534,15 @@ void loop() {
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
         goOnline(/*atBoot=*/false);
-      } else if (millis() - g_lastWifiTry >= WIFI_RETRY_MS) {
+      } else if (g_wifiRound) {
+        g_wifiRound = wifiTryNext(g_settings);
         g_lastWifiTry = millis();
-        WiFi.begin(g_settings.wifiSsid.c_str(), g_settings.wifiPassword.c_str());
+      } else if (millis() - g_lastWifiTry >=
+                 (WiFi.softAPgetStationNum() ? WIFI_RETRY_BUSY_MS : WIFI_RETRY_MS)) {
+        // Scanning takes the portal off its channel for a few seconds, so
+        // leave longer gaps while a phone is connected to it.
+        wifiScanAps(g_settings.wifiSsid);
+        g_wifiRound = true;
       }
       break;
 
